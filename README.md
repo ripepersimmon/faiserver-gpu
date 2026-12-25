@@ -44,10 +44,12 @@ command = "labres-mcp"
 | 도구 | 하는 일 |
 |---|---|
 | `check_my_gpu_usage` | 이 서버에서 지금 내 예약 GPU(→ `CUDA_VISIBLE_DEVICES`), 내 GPU 프로세스가 예약과 맞는지, 서버 경고 |
-| `get_my_reservations` | 진행 중·예정 예약 목록(id·서버·GPU·시간·수업 배정 여부) |
+| `get_my_reservations` | 진행 중·예정 예약 목록(id·서버·GPU·시간·수업 배정 여부), 미사용 자동 철회 예정 시각·최근 철회 내역 |
 | `find_available_gpus` | 시간대(기본 지금부터 1시간)에 예약 가능한 GPU |
 | `reserve_gpu` | 예약. 같은 시간대에 내 예약이 있으면 만들지 않음. GPU 생략 시 빈 GPU 자동 선택 |
 | `extend_reservation` / `release_reservation` | 연장 / 반납(되돌릴 수 없음, `gpu_indices` 로 일부 GPU 만 반납 가능) |
+
+시작된 예약의 GPU 를 **4시간 연속** 안 쓰면 그 GPU 예약은 자동 철회됩니다([서버 사용 지침](GUIDELINES.md) 1절).
 
 시각 입력은 `now`, `14:30`(오늘 KST), `2026-10-11 09:00`(KST), ISO8601 을 받습니다.
 예약한 GPU 로 실행할 때는 `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<번호>` 를 함께 지정하세요.
@@ -58,7 +60,7 @@ command = "labres-mcp"
 
 ```bash
 git clone https://github.com/ripepersimmon/faiserver-gpu.git
-cd faiserver-gpu && git -c advice.detachedHead=false checkout v1.0.3   # 검토된 태그를 고정해서 설치 (main 을 그대로 쓰지 않음)
+cd faiserver-gpu && git -c advice.detachedHead=false checkout v1.0.7   # 검토된 태그를 고정해서 설치 (main 을 그대로 쓰지 않음)
 sudo bash node-agent/install.sh          # 예약 웹앱의 NODE_AGENT_TOKEN 을 숨김 입력으로 묻습니다
 # 호스트명이 예약 시스템 서버 이름과 다르면: sudo NODE_NAME=<서버이름> bash ...
 ```

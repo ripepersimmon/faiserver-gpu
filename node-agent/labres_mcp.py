@@ -34,7 +34,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.0.3"
+VERSION = "1.0.7"
 KST = timezone(timedelta(hours=9))
 DEFAULT_URL = "https://faiserver.hufs.ac.kr"
 TOKEN_FILE = os.path.expanduser("~/.config/labres/token")
@@ -49,6 +49,8 @@ INSTRUCTIONS = (
     "- 예약이 없으면 사용자에게 알리고, 사용자가 원할 때만 find_available_gpus → reserve_gpu 로 예약한다. "
     "예약·연장·반납은 사용자에게 시간·GPU 를 확인받은 뒤 실행한다.\n"
     "- '[GPU 예약 경고]' 가 보이면 사용자에게 그대로 전달하고, 해결 전에는 새 GPU 작업을 시작하지 않는다.\n"
+    "- 시작된 예약의 GPU 를 4시간 연속 안 쓰면 그 GPU 예약은 자동 철회된다. 바로 쓸 만큼만 예약하고, "
+    "철회를 피하려고 빈 작업을 띄우지 않는다.\n"
     "- 시각은 한국 시간(KST) 기준이다."
 )
 
@@ -297,6 +299,33 @@ def _group(rows: list) -> list:
     return sorted(groups.values(), key=lambda g: g["start_at"])
 
 
+def _by_time(rows: list, key: str) -> list:
+    """같은 분에 철회되는 GPU 끼리 묶는다 → [("12/25(금) 18:20", "0,1"), ...]"""
+    out = {}
+    for r in sorted(rows, key=lambda r: (r[key], r["gpu_index"])):
+        out.setdefault(kst(r[key]), []).append(r["gpu_index"])
+    return [(t, ",".join(map(str, sorted(gpus)))) for t, gpus in out.items()]
+
+
+def _idle_notes(res: dict, now: datetime) -> str:
+    """미사용 자동 철회 안내: 1시간 넘게 안 쓴 내 GPU 의 철회 예정 시각 + 최근 철회 내역. 없으면 빈 문자열.
+    (서버가 관련 필드를 안 주면 — 기능이 꺼졌거나 구버전 — 아무것도 붙이지 않는다)"""
+    out = []
+    idle = [r for r in res.get("reservations") or []
+            if r.get("idle_release_at") and now - parse_db(r["idle_since"]) >= timedelta(hours=1)]
+    for node in sorted({r["node"] for r in idle}):
+        for t, gpus in _by_time([r for r in idle if r["node"] == node], "idle_release_at"):
+            out.append("⚠ %s GPU %s 미사용 중 — 계속 안 쓰면 %s KST 에 자동 철회됩니다." % (node, gpus, t))
+    gone = res.get("idle_released") or []
+    for node in sorted({r["node"] for r in gone}):
+        for t, gpus in _by_time([r for r in gone if r["node"] == node], "released_at"):
+            out.append("최근 자동 철회: %s GPU %s (%s KST, %g시간 연속 미사용)" % (
+                node, gpus, t, res.get("idle_release_hours") or 0))
+    if gone:
+        out.append("(켜 둔 JupyterLab 에는 재시작 전까지 철회된 GPU 도 보입니다. 그 GPU 는 쓰지 마세요)")
+    return "".join("\n" + x for x in out)
+
+
 def _fmt_session(g: dict, now: datetime) -> str:
     gpus = "CPU 전용" if any(x < 0 for x in g["gpus"]) else "GPU " + ",".join(map(str, sorted(g["gpus"])))
     live = parse_db(g["start_at"]) <= now < parse_db(g["end_at"])
@@ -311,13 +340,15 @@ def _fmt_session(g: dict, now: datetime) -> str:
 
 def tool_get_my_reservations(api: Api, args: dict) -> str:
     me = api.call("GET", "/me")
-    rows = api.call("GET", "/my/reservations").get("reservations") or []
+    res = api.call("GET", "/my/reservations")
+    rows = res.get("reservations") or []
     now = now_utc()
     head = "사용자: %s (%s) · 현재 %s KST" % (me.get("name"), me.get("role"), kst(now))
     if not rows:
-        return head + "\n살아 있는 예약이 없습니다."
+        return head + "\n살아 있는 예약이 없습니다." + _idle_notes(res, now)
     return head + "\n" + "\n".join(_fmt_session(g, now) for g in _group(rows)) + \
-        "\n(연장·반납은 id 로 — 멀티 GPU 예약은 세션 전체에 적용. 반납은 gpu_indices 로 일부 GPU 만 가능)"
+        "\n(연장·반납은 id 로 — 멀티 GPU 예약은 세션 전체에 적용. 반납은 gpu_indices 로 일부 GPU 만 가능)" + \
+        _idle_notes(res, now)
 
 
 def _free_gpus(nodes: list, avail: dict, s: datetime, e: datetime, node: str | None) -> tuple:
@@ -371,7 +402,8 @@ def tool_check_my_gpu_usage(api: Api, args: dict) -> str:
     nodes = api.call("GET", "/nodes").get("nodes") or []
     here = local_node([n["node"] for n in nodes])
     now = now_utc()
-    rows = api.call("GET", "/my/reservations").get("reservations") or []
+    res = api.call("GET", "/my/reservations")
+    rows = res.get("reservations") or []
     out = []
     if here is None:
         out.append("이 머신은 예약 시스템의 GPU 서버가 아닙니다(%s). 예약 현황만 보여 줍니다." % socket.gethostname())
@@ -403,7 +435,7 @@ def tool_check_my_gpu_usage(api: Api, args: dict) -> str:
     others = [g for g in _group(rows) if not (g["node"] == here and parse_db(g["start_at"]) <= now < parse_db(g["end_at"]))]
     if others:
         out.append("다른 예약:\n" + "\n".join(_fmt_session(g, now) for g in others))
-    return "\n".join(out)
+    return "\n".join(out) + _idle_notes(res, now)
 
 
 def tool_reserve_gpu(api: Api, args: dict) -> str:
@@ -417,7 +449,8 @@ def tool_reserve_gpu(api: Api, args: dict) -> str:
         raise ToolError("예약할 수 없는 서버: %s (가능: %s)" % (node, ", ".join(names)))
 
     # 같은 시간대에 내 예약이 이미 있으면 새로 만들지 않는다(중복 예약 방지 — 명시적으로 원할 때만 추가).
-    mine = api.call("GET", "/my/reservations").get("reservations") or []
+    my_res = api.call("GET", "/my/reservations")
+    mine = my_res.get("reservations") or []
     overlap = [r for r in mine if parse_db(r["start_at"]) < e and s < parse_db(r["end_at"])]
     if overlap and not args.get("allow_additional"):
         return "이미 이 시간대에 내 예약이 있어 새로 만들지 않았습니다:\n" + \
@@ -440,10 +473,12 @@ def tool_reserve_gpu(api: Api, args: dict) -> str:
     if args.get("purpose"):
         body["purpose"] = str(args["purpose"])[:200]
     res = api.call("POST", "/reserve", body=body)
+    idle_h = my_res.get("idle_release_hours")
     return "예약했습니다: %s GPU %s · %s ~ %s KST (id %s)\n→ GPU 작업은 export CUDA_DEVICE_ORDER=PCI_BUS_ID " \
            "CUDA_VISIBLE_DEVICES=%s 로 실행하세요." % (
         node, ",".join(map(str, gpus)), kst(s), kst(e), ", ".join(map(str, res.get("ids") or [])),
-        ",".join(map(str, gpus)))
+        ",".join(map(str, gpus))) + \
+        ("\n→ 시작 뒤 %g시간 연속 안 쓰는 GPU 는 예약이 자동 철회됩니다." % idle_h if idle_h else "")
 
 
 def tool_extend_reservation(api: Api, args: dict) -> str:
@@ -488,7 +523,8 @@ _TIME_DESC = "now, HH:MM(오늘 KST), 'YYYY-MM-DD HH:MM'(KST) 또는 ISO8601"
 TOOLS = [
     {
         "name": "get_my_reservations",
-        "description": "내 GPU 예약(진행 중·예정) 목록. 각 예약의 id·서버·GPU·시간(KST)·수업 배정 여부.",
+        "description": "내 GPU 예약(진행 중·예정) 목록. 각 예약의 id·서버·GPU·시간(KST)·수업 배정 여부. "
+                       "오래 안 쓴 GPU 의 자동 철회 예정 시각과 최근 철회 내역도 알려 준다.",
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": {"title": "내 예약 조회", "readOnlyHint": True},
         "fn": tool_get_my_reservations,
@@ -516,7 +552,8 @@ TOOLS = [
     {
         "name": "reserve_gpu",
         "description": "GPU 예약을 만든다. 같은 시간대에 내 예약이 이미 있으면 만들지 않고 기존 예약을 알려 준다. "
-                       "gpu_indices 를 생략하면 빈 GPU 를 count 개 자동으로 고른다. 사용자에게 시간·GPU 를 확인받은 뒤 호출할 것.",
+                       "gpu_indices 를 생략하면 빈 GPU 를 count 개 자동으로 고른다. 사용자에게 시간·GPU 를 확인받은 뒤 호출할 것. "
+                       "시작 뒤 4시간 연속 안 쓰는 GPU 는 자동 철회되므로 바로 쓸 만큼만 예약한다.",
         "inputSchema": {"type": "object", "properties": {
             "node": {"type": "string", "description": "서버 이름. 생략하면 지금 이 GPU 서버"},
             "start": {"type": "string", "description": "시작. " + _TIME_DESC + ". 기본 now"},

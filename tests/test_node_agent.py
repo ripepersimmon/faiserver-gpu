@@ -547,6 +547,35 @@ def test_mcp_release_some_gpus_of_session(monkeypatch):
     assert api.stopped == [("/reservations/22/stop", None)]
 
 
+def test_mcp_idle_release_notes(monkeypatch):
+    """1시간 넘게 안 쓴 GPU 의 철회 예정 시각과 최근 철회 내역을 붙이고, 서버가 필드를 안 주면 아무것도 안 붙인다."""
+    monkeypatch.setattr(mcp, "now_utc", lambda: NOW)
+    monkeypatch.setattr(mcp, "local_node", lambda known=None: "fai001")
+    monkeypatch.setattr(mcp, "my_gpu_procs", lambda: [])
+    monkeypatch.setattr(mcp, "node_warning", lambda: None)
+    mine = [dict(_res("rita", g, -300, 600), id=20 + g, node="fai001", purpose=None) for g in range(3)]
+
+    class IdleApi(FakeApi):
+        def call(self, method, path, body=None, query=None):
+            r = super().call(method, path, body, query)
+            if path == "/my/reservations":
+                r = dict(r, idle_release_hours=4, idle_released=[
+                    {"id": 9, "node": "fai001", "gpu_index": 3, "released_at": mcp.to_api(NOW - timedelta(hours=1))}])
+            return r
+
+    for g, idle_min in ((0, 120), (1, 120), (2, 10)):     # GPU2 는 10분째라 아직 안내하지 않는다
+        since = NOW - timedelta(minutes=idle_min)
+        mine[g].update(idle_since=mcp.to_api(since), idle_release_at=mcp.to_api(since + timedelta(hours=4)))
+    for tool in ("get_my_reservations", "check_my_gpu_usage"):
+        text = _rpc(IdleApi(mine=mine), "tools/call", {"name": tool, "arguments": {}})["result"]["content"][0]["text"]
+        assert "fai001 GPU 0,1 미사용 중 — 계속 안 쓰면 03/02(토) 16:00 KST" in text
+        assert "최근 자동 철회: fai001 GPU 3 (03/02(토) 13:00 KST, 4시간 연속 미사용)" in text
+    out = _rpc(IdleApi(), "tools/call", {"name": "reserve_gpu", "arguments": {"hours": 1}})["result"]["content"][0]["text"]
+    assert "4시간 연속 안 쓰는 GPU" in out
+    for name, args in (("get_my_reservations", {}), ("reserve_gpu", {"hours": 1})):
+        assert "철회" not in _rpc(FakeApi(), "tools/call", {"name": name, "arguments": args})["result"]["content"][0]["text"]
+
+
 # --------------------------------------------------------------------------- #
 # 공유 모델 폴더 (labres-models.profile.sh, CLAUDE.md.block)
 # --------------------------------------------------------------------------- #
